@@ -1408,12 +1408,17 @@ model Guild {
   // false once the bot is removed (guildDelete). Rows are kept so re-adding the
   // bot restores all settings/history; the crons and dashboard filter on active.
   active      Boolean   @default(true)
+  // DB-durable monotonic lifecycle generation for bot membership.
+  // Int32 epoch: PostgreSQL raises overflow instead of wrapping, fail closed.
+  lifecycleEpoch Int @default(0) @map("lifecycle_epoch")
   botJoinedAt DateTime  @default(now()) @map("bot_joined_at")
   botLeftAt   DateTime? @map("bot_left_at")
   // Optional free-trial expiry started at first join. null = no trial window.
   trialEndsAt DateTime? @map("trial_ends_at")
   createdAt   DateTime  @default(now()) @map("created_at")
   updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  echoSettings EchoSettings?
 
   @@index([active])
   @@map("guilds")
@@ -1427,6 +1432,9 @@ model GuildManager {
   // for guilds the bot is in where the user is owner/admin, recomputed at login.
   canManage Boolean  @default(true) @map("can_manage")
   isOwner   Boolean  @default(false) @map("is_owner") // Discord guild owner (not the system Owner)
+  // Null on legacy rows; only a fresh bot/OAuth proof can fill these.
+  proofLifecycleEpoch Int? @map("proof_lifecycle_epoch")
+  proofOwnerId String? @map("proof_owner_id")
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
@@ -1434,6 +1442,14 @@ model GuildManager {
   @@index([discordId])
   @@index([guildId])
   @@map("guild_managers")
+}
+
+model GuildManagerSyncFence {
+  discordId String @id @map("discord_id")
+  attemptEpoch Int @default(0) @map("attempt_epoch")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("guild_manager_sync_fences")
 }
 
 // ── HOME-LAYER CONFIG MAPPING (Part 3) ───────────────────────────────────────
@@ -2223,4 +2239,82 @@ model SupportMessage {
   @@unique([threadId, requestKey])
   @@index([threadId, createdAt])
   @@map("support_messages")
+}
+
+// Additive per-token deny list: preexisting unrevoked JWTs remain
+// usable; logout invalidates only the exact token and never Premium rights.
+model AuthTokenRevocation {
+  tokenHash String   @id @map("token_hash") @db.VarChar(64)
+  discordId String   @map("discord_id") @db.VarChar(20)
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(6)
+  revokedAt DateTime @default(now()) @map("revoked_at") @db.Timestamptz(6)
+
+  @@index([expiresAt], map: "auth_token_revocations_expires_at_idx")
+  @@map("auth_token_revocations")
+}
+
+// Local-preview metadata only. No content or provider credentials.
+model EchoSettings {
+  guildId                  String  @id @map("guild_id")
+  guild                    Guild   @relation(fields: [guildId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  revision                 Int     @default(1)
+  sourceChannelId          String? @map("source_channel_id")
+  sourceLocale             String  @default("en") @map("source_locale")
+  targets                  Json    @default("[]")
+  engine                   String  @default("LOCAL")
+  mode                     String  @default("REVIEW_REQUIRED")
+  optInRequested           Boolean @default(false) @map("opt_in_requested")
+  automaticSelected        Boolean @default(false) @map("automatic_selected")
+  automaticAcknowledged    Boolean @default(false) @map("automatic_acknowledged")
+  externalConsentRequested Boolean @default(false) @map("external_consent_requested")
+  jobs                     EchoPreviewJob[]
+  usage                    EchoPreviewUsage[]
+
+  @@map("as04_echo_settings")
+}
+
+model EchoPreviewJob {
+  id               String       @id @db.Uuid
+  guildId          String       @map("guild_id")
+  settings         EchoSettings @relation(fields: [guildId], references: [guildId], onDelete: Cascade, onUpdate: Cascade)
+  actorId          String       @map("actor_id")
+  requestId        String       @db.Uuid @map("request_id")
+  instanceId       String       @db.Uuid @map("instance_id")
+  settingsRevision Int          @map("settings_revision")
+  policyRevision   String       @db.Uuid @map("policy_revision")
+  targetLocale     String       @map("target_locale")
+  chargedChars     Int          @map("charged_chars")
+  state            String       @default("QUEUED")
+  attemptId        String?      @db.Uuid @map("attempt_id")
+  expiresAt        DateTime     @db.Timestamptz(3) @map("expires_at")
+
+  @@unique([guildId, requestId])
+  @@index([guildId, state])
+  @@index([expiresAt])
+  @@map("as04_echo_preview_jobs")
+}
+
+model EchoPreviewUsage {
+  guildId      String       @map("guild_id")
+  settings     EchoSettings @relation(fields: [guildId], references: [guildId], onDelete: Cascade, onUpdate: Cascade)
+  usageDay     DateTime     @db.Date @map("usage_day")
+  chargedChars Int          @map("charged_chars")
+
+  @@id([guildId, usageDay])
+  @@map("as04_echo_preview_usage")
+}
+
+// Only a separately admitted operator may configure this singleton. No seed,
+// default capacities or API writers. The application only locks/reads it.
+model EchoCapacityPolicy {
+  id                  Int    @id
+  revision            String @unique @db.Uuid
+  freeDailyChars      Int    @map("free_daily_chars")
+  freeMaxPending      Int    @map("free_max_pending")
+  freeMaxTextChars    Int    @map("free_max_text_chars")
+  premiumDailyChars   Int    @map("premium_daily_chars")
+  premiumMaxPending   Int    @map("premium_max_pending")
+  premiumMaxTextChars Int    @map("premium_max_text_chars")
+
+  @@map("as04_echo_capacity_policy")
 }
